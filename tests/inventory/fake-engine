@@ -1,0 +1,36 @@
+#!/usr/bin/env sh
+# A stand-in for the docker and podman CLIs, answering the calls `inventory` makes from files in
+# $FAKE_ENGINE. Each line of a file is printed as the CLI would print it under the adapter's
+# --format, so these files hold the adapters' tab-separated rows.
+#   scopes                    contexts or connections (NAME<TAB>LOCATION)
+#   SCOPE.images              image rows                 SCOPE.ids        container IDs (docker)
+#   SCOPE.inspect             docker inspect rows        SCOPE.containers podman ps rows
+#   SCOPE.fail                stderr of a failed image listing
+#   SCOPE.sleep               present to hang the scope
+#   SCOPE.containers-fail     present to fail the container listing
+set -eu
+dir=${FAKE_ENGINE:?}
+scope=default
+case "${1:-}" in --context|--connection) scope=$2; shift 2 ;; esac
+case "$*" in
+  "context ls"*|"system connection list"*)
+    [ -f "$dir/scopes" ] || exit 1
+    case "$*" in *connection*) suffix=connection ;; *) suffix= ;; esac
+    while IFS= read -r line; do printf '%s\t%s\n' "$line" "$suffix"; done <"$dir/scopes"
+    ;;
+  "image ls"*)
+    [ ! -f "$dir/$scope.sleep" ] || sleep 60
+    if [ -f "$dir/$scope.fail" ]; then cat "$dir/$scope.fail" >&2; exit 1; fi
+    cat "$dir/$scope.images" 2>/dev/null || :
+    ;;
+  "container ls --all --quiet"*)
+    [ ! -f "$dir/$scope.containers-fail" ] || exit 1
+    cat "$dir/$scope.ids" 2>/dev/null || :
+    ;;
+  "container inspect"*) cat "$dir/$scope.inspect" ;;
+  "container ls --all --no-trunc"*)
+    [ ! -f "$dir/$scope.containers-fail" ] || exit 1
+    cat "$dir/$scope.containers" 2>/dev/null || :
+    ;;
+  *) printf 'fake-engine: unexpected call: %s\n' "$*" >&2; exit 2 ;;
+esac
