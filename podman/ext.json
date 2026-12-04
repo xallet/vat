@@ -45,7 +45,8 @@
         "CONTAINER_HOST"
       ],
       "role": [
-        "virtualizer"
+        "virtualizer",
+        "installer"
       ],
       "runtime": "manager",
       "selector_key": "podman",
@@ -69,6 +70,9 @@
       "operations": [
         {
           "name": "list"
+        },
+        {
+          "name": "inventory"
         },
         {
           "name": "validate"

@@ -1,6 +1,196 @@
 #!/usr/bin/env sh
 set -eu
 
+# inventory (docs/adr-inventory.md in webong/ext): one scope per engine endpoint, images as
+# installations and containers as instances. Scopes are scanned concurrently; one that has not
+# answered by the deadline is reported unavailable, so a hung engine never fails the report.
+inventory_assemble='
+function esc(s,  out, i) {
+  gsub(/[[:cntrl:]]/, "", s)
+  out = ""
+  while ((i = match(s, /[\\"]/)) > 0) { out = out substr(s, 1, i - 1) "\\" substr(s, i, 1); s = substr(s, i + 1) }
+  return "\"" out s "\""
+}
+function ok(v) { return v != "" && length(v) <= 1024 && v !~ /[[:cntrl:]]/ }
+function digest(id) { if (length(id) == 64 && id !~ /[^0-9a-f]/) return "sha256:" id; return id }
+function named(v) { return v != "" && v != "<none>" }
+function lists(n) { return st[n] == "complete" || st[n] == "partial" }
+function cut(n) { if (st[n] == "complete") st[n] = "partial" }
+function add(set, j, v) {
+  if (!ok(v) || ((set, j, v) in member) || count[set, j] >= 64) return
+  member[set, j, v] = 1
+  values[set, j] = values[set, j] (count[set, j]++ ? "," : "") esc(v)
+}
+function state(s) {
+  s = tolower(s)
+  if (s == "running" || s == "restarting") return "running"
+  if (s == "paused") return "paused"
+  if (s == "exited" || s == "created" || s == "dead" || s == "stopped" || s == "configured" || s == "initialized") return "stopped"
+  return "unknown"
+}
+BEGIN { FS = "\t" }
+$1 == "S" {
+  cur = ++scopes; id[cur] = $2; location[cur] = $3; st[cur] = $4; reason[cur] = $5; at[cur] = $6
+  if (!ok($2) || ($2 in seen) || scopes > 64) skip[cur] = 1
+  seen[$2] = 1
+  next
+}
+$1 == "I" {
+  if (skip[cur] || !lists(cur)) next
+  image = digest($2)
+  if (image == "") { cut(cur); next }
+  if (!((cur, image) in slot)) { slot[cur, image] = ++images; iscope[images] = cur; iid[images] = image }
+  j = slot[cur, image]
+  if (named($3)) {
+    if (package[j] == "") { package[j] = $3; if (named($4)) version[j] = $4 }
+    if (named($4)) add("tags", j, $3 ":" $4)
+    if (named($5)) add("digests", j, $3 "@" $5)
+  }
+  next
+}
+$1 == "C" {
+  if (skip[cur] || !lists(cur)) next
+  containers++; cscope[containers] = cur; cid[containers] = $2; cimage[containers] = digest($3)
+  cstate[containers] = state($4); cname[containers] = $5; sub(/^\//, "", cname[containers]); cref[containers] = $6
+  next
+}
+END {
+  budget = 4000000
+  for (n = 1; n <= scopes; n++) used += 512
+  for (j = 1; j <= images; j++) {
+    n = iscope[j]; key = "image/" iid[j]; p = named(package[j]) ? package[j] : "<none>"
+    if (kept >= 20000 || !ok(key) || !ok(p) || (version[j] != "" && !ok(version[j]))) { cut(n); continue }
+    attributes = ""
+    if (count["tags", j]) attributes = "\"tags\":[" values["tags", j] "]"
+    if (count["digests", j]) attributes = attributes (attributes == "" ? "" : ",") "\"repo_digests\":[" values["digests", j] "]"
+    record = "{\"id\":" esc(key) ",\"scope\":" esc(id[n]) ",\"kind\":\"image\",\"package\":" esc(p)
+    if (version[j] != "") record = record ",\"version\":" esc(version[j])
+    if (attributes != "") record = record ",\"attributes\":{" attributes "}"
+    record = record "}"
+    if (used + length(record) + 1 > budget) { cut(n); continue }
+    used += length(record) + 1; installation[++kept] = record; listed[n, key] = 1
+  }
+  for (c = 1; c <= containers; c++) {
+    n = cscope[c]; key = "container/" cid[c]
+    if (made >= 5000 || !ok(key)) { cut(n); continue }
+    record = "{\"id\":" esc(key) ",\"scope\":" esc(id[n]) ",\"kind\":\"container\""
+    if ((n, "image/" cimage[c]) in listed) record = record ",\"installation\":" esc("image/" cimage[c])
+    record = record ",\"state\":\"" cstate[c] "\""
+    attributes = ""
+    if (ok(cname[c])) attributes = "\"name\":" esc(cname[c])
+    if (ok(cref[c])) attributes = attributes (attributes == "" ? "" : ",") "\"image\":" esc(cref[c])
+    if (attributes != "") record = record ",\"attributes\":{" attributes "}"
+    record = record "}"
+    if (used + length(record) + 1 > budget) { cut(n); continue }
+    used += length(record) + 1; instance[++made] = record
+  }
+  printf "{\"version\":1,\"scopes\":["
+  for (n = 1; n <= scopes; n++) {
+    if (skip[n]) continue
+    printf "%s{\"id\":%s,\"kind\":\"environment\"", (printed++ ? "," : ""), esc(id[n])
+    if (ok(location[n])) printf ",\"location\":%s", esc(location[n])
+    printf ",\"coverage\":{\"state\":\"%s\"", st[n]
+    if (reason[n] != "") printf ",\"reason\":\"%s\"", reason[n]
+    printf "},\"observed_at\":\"%s\"}", at[n]
+  }
+  printf "],\"installations\":["
+  for (j = 1; j <= kept; j++) printf "%s%s", (j > 1 ? "," : ""), installation[j]
+  printf "],\"instances\":["
+  for (c = 1; c <= made; c++) printf "%s%s", (c > 1 ? "," : ""), instance[c]
+  printf "]}\n"
+}'
+
+inventory_report() {
+  tab=$(printf '\t')
+  now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  if [ -z "$inventory_tool" ] || [ ! -x "$inventory_tool" ]; then
+    printf '{"version":1,"scopes":[{"id":"default","kind":"environment","coverage":{"state":"unsupported","reason":"tool_missing"},"observed_at":"%s"}]}\n' "$now"
+    return 0
+  fi
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/ext-inventory.XXXXXX")
+  trap 'rm -rf "$tmp"' EXIT
+  inventory_scopes >"$tmp/scopes" 2>/dev/null || :
+  [ -s "$tmp/scopes" ] || printf 'default\t\t\n' >"$tmp/scopes"
+  count=0
+  pids=
+  while IFS= read -r line; do
+    name=${line%%"$tab"*}; rest=${line#*"$tab"}; location=${rest%%"$tab"*}; flag=${rest#*"$tab"}
+    [ -n "$name" ] || continue
+    count=$((count + 1))
+    [ "$count" -le 64 ] || break
+    printf 'S\t%s\t%s\tunavailable\tno_device\t%s\n' "$name" "$location" "$now" >"$tmp/$count.timeout"
+    (trap - EXIT; inventory_scope "$tmp/$count" "$name" "$location" "$flag") </dev/null >/dev/null 2>&1 &
+    pids="$pids $!"
+  done <"$tmp/scopes"
+  ticks=$(( ${EXT_INVENTORY_DEADLINE:-25} * 10 ))
+  while [ "$ticks" -gt 0 ]; do
+    pending=0; i=1
+    while [ "$i" -le "$count" ]; do [ -f "$tmp/$i.s" ] || pending=1; i=$((i + 1)); done
+    [ "$pending" -eq 1 ] || break
+    sleep 0.1; ticks=$((ticks - 1))
+  done
+  for pid in $pids; do pkill -P "$pid" 2>/dev/null || :; kill "$pid" 2>/dev/null || :; done
+  i=1
+  while [ "$i" -le "$count" ]; do
+    if [ -f "$tmp/$i.s" ]; then cat "$tmp/$i.s" "$tmp/$i.d"; else cat "$tmp/$i.timeout"; fi
+    i=$((i + 1))
+  done | LC_ALL=C awk "$inventory_assemble"
+}
+
+# inventory_failed ERRFILE prints the coverage of a scope whose image listing failed.
+inventory_failed() {
+  if grep -qi 'permission denied' "$1"; then printf 'permission-denied\tpermission'; else printf 'unavailable\tno_device'; fi
+}
+
+# inventory_finish OUT NAME LOCATION STATE REASON AT publishes a scanned scope.
+inventory_finish() {
+  printf 'S\t%s\t%s\t%s\t%s\t%s\n' "$2" "$3" "$4" "$5" "$6" >"$1.s.tmp"
+  mv "$1.s.tmp" "$1.s"
+}
+
+# inventory_resolve NAME prints the native CLI: EXT_ADAPTER_REAL_COMMAND when it is usable, or else
+# the first NAME on PATH. A ctx wrapper script, one that hands the command back to `ext ctx run` or
+# `ctx run`, is skipped, since running it would call this adapter again.
+inventory_wrapper() { [ "$(head -c 2 "$1" 2>/dev/null)" = '#!' ] && grep -Eq 'ctx"? run ' "$1" 2>/dev/null; }
+inventory_resolve() {
+  if [ -n "${EXT_ADAPTER_REAL_COMMAND:-}" ] && [ -x "$EXT_ADAPTER_REAL_COMMAND" ] && ! inventory_wrapper "$EXT_ADAPTER_REAL_COMMAND"; then
+    printf '%s' "$EXT_ADAPTER_REAL_COMMAND"; return 0
+  fi
+  old_ifs=$IFS; IFS=:
+  for dir in $PATH; do
+    if [ -n "$dir" ] && [ -f "$dir/$1" ] && [ -x "$dir/$1" ] && ! inventory_wrapper "$dir/$1"; then IFS=$old_ifs; printf '%s' "$dir/$1"; return 0; fi
+  done
+  IFS=$old_ifs
+}
+
+inventory_scopes() { "$inventory_tool" context ls --format "{{.Name}}${tab}{{.DockerEndpoint}}${tab}"; }
+
+# inventory_scope OUT CONTEXT ENDPOINT FLAG lists one context's images and containers.
+inventory_scope() {
+  at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  state=complete; reason=
+  if "$inventory_tool" --context "$2" image ls --no-trunc --format "I${tab}{{.ID}}${tab}{{.Repository}}${tab}{{.Tag}}${tab}{{.Digest}}" >"$1.d" 2>"$1.e"; then
+    if ids=$("$inventory_tool" --context "$2" container ls --all --quiet --no-trunc 2>>"$1.e"); then
+      if [ -n "$ids" ]; then
+        printf '%s\n' "$ids" | xargs "$inventory_tool" --context "$2" container inspect --format "C${tab}{{.Id}}${tab}{{.Image}}${tab}{{.State.Status}}${tab}{{.Name}}${tab}{{.Config.Image}}" >>"$1.d" 2>>"$1.e" || state=partial
+      fi
+    else
+      state=partial
+    fi
+  else
+    : >"$1.d"
+    failed=$(inventory_failed "$1.e"); state=${failed%%"$tab"*}; reason=${failed#*"$tab"}
+  fi
+  inventory_finish "$1" "$2" "$3" "$state" "$reason" "$at"
+}
+
+if [ "${1:-}" = inventory ]; then
+  inventory_tool=$(inventory_resolve docker)
+  inventory_report
+  exit 0
+fi
+
+
 docker=${EXT_ADAPTER_REAL_COMMAND:-}
 [ -n "$docker" ] && [ -x "$docker" ] || { printf 'docker: Docker CLI is not installed\n' >&2; exit 127; }
 operation=${1:-}
