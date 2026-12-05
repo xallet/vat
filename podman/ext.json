@@ -55,7 +55,8 @@
       ],
       "surfaces": [
         "shell"
-      ]
+      ],
+      "stability": "stable"
     }
   },
   "kind": "package",
