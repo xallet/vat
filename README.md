@@ -45,3 +45,19 @@ tests/inventory/run.sh
 `tests/inventory/validate.py` checks a report against the contract; it is held
 to the contract's fixtures, copied into `tests/inventory/fixtures/v1` from
 webong/ext.
+
+## Releasing
+
+Push a tag `ADAPTER-vX.Y.Z` (for example `homebrew-v0.1.0`). The release workflow
+packs the adapter for every target with `scripts/release.sh`, writes `index.json`,
+and attaches both to a GitHub release. Users install it with:
+
+```sh
+ext source add ADAPTER https://github.com/OWNER/REPO/releases/download/ADAPTER-vX.Y.Z/index.json
+ext package install --source ADAPTER
+ext package trust ADAPTER
+```
+
+Installing from a GitHub release needs an ext with webong/ext#270, which follows
+the redirect GitHub answers release downloads with. Run `scripts/release.sh ADAPTER
+X.Y.Z DIR` locally to see what a release would publish.
